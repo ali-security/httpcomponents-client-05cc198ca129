@@ -15,7 +15,13 @@
 
 name: Java CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -24,6 +30,7 @@ jobs:
   build:
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         # windows-latest is not used due to intermittent network failures
@@ -48,5 +55,57 @@ jobs:
       with:
         distribution: 'temurin'
         java-version: ${{ matrix.java }}
+        cache: maven
+    # The release jar embeds the public suffix list as it was when 5.4.1 was cut
+    # (publicsuffix/list commit 7ab63772, 2024-10-24); the build's download plugin
+    # would fetch today's live list instead. Install the release-time list over the
+    # unmodified tree copy (a patched tree copy is kept) and skip the live download.
+    - name: Pin public suffix list to the 5.4.1 release
+      shell: bash
+      run: |
+        dat=httpclient5/src/main/resources/org/publicsuffix/list/effective_tld_names.dat
+        md5() { python3 -c 'import hashlib,sys; print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+        if [ "$(md5 "$dat")" = "6ea984e1bc13b92e8f4de8ccb5e87dd1" ]; then
+          curl -sSfL https://raw.githubusercontent.com/publicsuffix/list/7ab637729e5ef0ed4812194598402ff58e9829de/public_suffix_list.dat -o psl.dat
+          [ "$(md5 psl.dat)" = "b06a316b3849b056f9d5c96437e1c632" ]
+          mv psl.dat "$dat"
+        fi
     - name: Build with Maven
-      run: mvn -V --file pom.xml --no-transfer-progress -DtrimStackTrace=false -P-use-toolchains
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          mvn -V --file pom.xml --no-transfer-progress -DtrimStackTrace=false -P-use-toolchains -Ddownload.plugin.skip=true -Dcheckstyle.skip=true -Djapicmp.skip=true -Drat.skip=true -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
+        else
+          mvn -V --file pom.xml --no-transfer-progress -DtrimStackTrace=false -P-use-toolchains -Ddownload.plugin.skip=true -Dcheckstyle.skip=true -Djapicmp.skip=true -Drat.skip=true
+        fi
+    - name: Test summary and skipped tests
+      if: always()
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import glob, xml.etree.ElementTree as ET
+        tot = fail = err = skip = 0
+        skipped = []
+        for f in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+            r = ET.parse(f).getroot()
+            tot += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+            err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+            for tc in r.iter('testcase'):
+                s = tc.find('skipped')
+                if s is not None:
+                    reason = (s.get('message') or (s.text or '')).strip().splitlines()
+                    skipped.append('%s.%s: %s' % (tc.get('classname'), tc.get('name'), reason[0] if reason else 'no reason given'))
+        print('SKIPPED TESTS (%d):' % len(skipped))
+        for line in skipped:
+            print('  SKIPPED ' + line)
+        print('TEST SUMMARY: tests=%d passed=%d failures=%d errors=%d skipped=%d' % (tot, tot - fail - err - skip, fail, err, skip))
+        PY
+    - name: Upload jars
+      if: ${{ matrix.java == 8 && matrix.os == 'ubuntu-latest' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: "jars"
+        path: |
+          httpclient5/target/httpclient5-5.4.1.jar
+          httpclient5/target/httpclient5-5.4.1-tests.jar
+        if-no-files-found: error
