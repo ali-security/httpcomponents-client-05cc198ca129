@@ -36,6 +36,7 @@ import org.apache.hc.client5.http.cookie.CookieOrigin;
 import org.apache.hc.client5.http.cookie.MalformedCookieException;
 import org.apache.hc.client5.http.psl.DomainType;
 import org.apache.hc.client5.http.psl.PublicSuffixMatcher;
+import org.apache.hc.client5.http.psl.PublicSuffixMatcherLoader;
 import org.apache.hc.client5.http.utils.DateUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -390,6 +391,42 @@ class TestBasicCookieAttribHandlers {
         cookie.setAttribute(Cookie.DOMAIN_ATTR, "localhost");
         Assertions.assertTrue(h.match(cookie, new CookieOrigin("localhost", 80, "/stuff", false)));
     }
+
+    @Test
+    void testPublicSuffixFilterDefaultMatcher() {
+        // The default public suffix list must be loaded and enforced (CVE-2025-27820)
+        final BasicClientCookie cookie = new BasicClientCookie("name", "value");
+
+        final PublicSuffixDomainFilter h = new PublicSuffixDomainFilter(
+                BasicDomainHandler.INSTANCE, PublicSuffixMatcherLoader.getDefault());
+
+        // Cookies scoped to a public suffix must never match
+        cookie.setDomain(".co.uk");
+        cookie.setAttribute(Cookie.DOMAIN_ATTR, ".co.uk");
+        Assertions.assertFalse(h.match(cookie, new CookieOrigin("victim.co.uk", 80, "/stuff", false)));
+
+        cookie.setDomain("co.uk");
+        cookie.setAttribute(Cookie.DOMAIN_ATTR, "co.uk");
+        Assertions.assertFalse(h.match(cookie, new CookieOrigin("victim.co.uk", 80, "/stuff", false)));
+
+        cookie.setDomain(".foo.ck");
+        cookie.setAttribute(Cookie.DOMAIN_ATTR, ".foo.ck");
+        Assertions.assertFalse(h.match(cookie, new CookieOrigin("victim.foo.ck", 80, "/stuff", false)));
+
+        cookie.setDomain(".com");
+        cookie.setAttribute(Cookie.DOMAIN_ATTR, ".com");
+        Assertions.assertFalse(h.match(cookie, new CookieOrigin("apache.com", 80, "/stuff", false)));
+
+        // Cookies scoped to a registrable domain still match
+        cookie.setDomain(".apache.co.uk");
+        cookie.setAttribute(Cookie.DOMAIN_ATTR, ".apache.co.uk");
+        Assertions.assertTrue(h.match(cookie, new CookieOrigin("www.apache.co.uk", 80, "/stuff", false)));
+
+        cookie.setDomain("apache.com");
+        cookie.setAttribute(Cookie.DOMAIN_ATTR, "apache.com");
+        Assertions.assertTrue(h.match(cookie, new CookieOrigin("apache.com", 80, "/stuff", false)));
+    }
+
     @Test
     void testBasicHttpOnlyParse() throws Exception {
         final BasicClientCookie cookie = new BasicClientCookie("name", "value");
